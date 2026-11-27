@@ -23,16 +23,22 @@ The system predicts city-wide CPCB-style NAQI from 1 to 5 days ahead ($h=1..5$) 
   - Aggregated to 3,195 calendar days (`clean_daily.csv`), achieving **99.87% coverage (3,191 valid days; 4 missing days)**.
 
 - **Feature Engineering & Leakage Controls**:
-  - Engineered **38 features** using strictly historical trailing information ($t' \le t$): trailing rolling windows, lags, daily maxima, wind vectors, and cyclical calendar harmonics.
+  - Engineered **41 features** using strictly historical trailing information ($t' \le t$): trailing rolling windows, lags, daily maxima, wind vectors, cyclical calendar harmonics, and 3 interaction/dynamic features (`aqi_change_rate`, `pm25_wind_interaction`, `temp_inversion_proxy`).
   - Multi-horizon targets: `target_h1` ... `target_h5` ($AQI_{t+h}$). 59 rows dropped due to trailing lags (7 days), forward targets (5 days), and mid-series missing data ripple (47 days); **3,136 model-ready rows**.
   - Chronological partition with 5-day buffer gaps: **Train** (1,887 days, ≤ 2023-03-31), **Validation** (352 days, 2023-04-06 to 2024-03-31), **Holdout Test** (887 days, 2024-04-06 to 2026-09-25, spanning two complete winter seasons).
   - Hyperparameter tuning conducted on Train only via 4-fold expanding-window `TimeSeriesSplit(n_splits=4, gap=5)`.
 
+- **Models & Precision-Recall Trade-off**:
+  - **Baselines**: Persistence, Climatology, and Damped Anomaly Persistence (chosen as best baseline per validation MAE across all horizons $h=1..5$).
+  - **Ridge Regression**: Linear baseline with `StandardScaler` (`alpha=100.0`).
+  - **Random Forest (`models/rf_h1.pkl`..`rf_h5.pkl`)**: Tuned via `RandomizedSearchCV` (raw vs `log1p` target). Achieves the **lowest overall MAE** (27.83 at Day +1) and **highest Alert Precision** (88.3% at Day +1), minimizing false alarms.
+  - **LightGBM (`models/lgbm_h1.pkl`..`lgbm_h5.pkl`)**: `LGBMRegressor` (`objective="regression_l1"`) trained with severe-day sample weights ($3.0\times$ for $\text{AQI} > 300$, $5.0\times$ for $\text{AQI} > 400$). Achieves the **highest Alert Recall** on extreme high-pollution episodes ($\text{AQI} > 200$) across all five horizons (**92.7%** at Day +1, **87.9%** at Day +5), overcoming tree-mean saturation at the cost of higher MAE and lower precision.
+
 - **Holdout Test Performance ($N=887$, 2024–2026)**:
   - *Best baseline definition*: The "best baseline" is chosen per horizon based on validation MAE among {Persistence, Climatology, Damped Anomaly Persistence} (`models/best_baseline.json`). Damped Anomaly Persistence achieves the lowest validation MAE across all five horizons ($h=1..5$). (Ridge is a model, not a baseline). All evaluations involving Damped Anomaly Persistence are post-hoc diagnostics.
-  - **Horizon $h=1$**: Random Forest achieves **MAE 27.57** (vs Damped Anomaly Persistence 28.90, Ridge 28.49, Persistence 30.97, Climatology 40.37), **RMSE 38.84**, **$R^2$ 0.876**, **Skill vs Best Baseline +4.6%** (95% block CI `[-2.18, -0.48]`, RF clearly better). Comparing models at $h=1$, RF achieves MAE 27.57 vs Ridge 28.49 (Δ MAE = -0.92, 95% block-bootstrap CI [-1.87, -0.03]), which just excludes zero.
-  - **Horizon $h=2$**: Random Forest achieves **MAE 36.34** (vs Damped Anomaly Persistence 36.25, Ridge 37.01, Climatology 40.43, Persistence 42.57), **Skill vs Best Baseline -0.3%**. Paired 95% block-bootstrap CI for RF vs best baseline is `[-1.05, +1.22]` (includes zero).
-  - **Horizons $h=3..5$**: Random Forest achieves MAE 38.75 ($h=3$), 40.26 ($h=4$), and 41.48 ($h=5$) vs Damped Anomaly Persistence 38.20 ($h=3$), 39.33 ($h=4$), and 39.79 ($h=5$). Paired bootstrap CIs with the best baseline include zero at $h=3,4$ (`[-1.07, +2.08]`, `[-0.88, +2.54]`), while at $h=5$ the CI `[+0.04, +3.22]` excludes zero with Damped Anomaly Persistence outperforming Random Forest.
+  - **Horizon $h=1$**: Random Forest achieves **MAE 27.83** (vs Damped Anomaly Persistence 28.90, Ridge 28.70, LightGBM 30.06, Persistence 30.97, Climatology 40.37), **RMSE 39.23**, **$R^2$ 0.873**, **Skill vs Best Baseline +3.7%** (95% block CI `[-2.04, -0.05]`, RF clearly better). LightGBM achieves **Alert Recall 92.7%** vs Random Forest **84.0%**.
+  - **Horizon $h=2$**: Random Forest achieves **MAE 36.32** (vs Damped Anomaly Persistence 36.25, Ridge 37.51, LightGBM 38.83, Climatology 40.43, Persistence 42.57), **Skill vs Best Baseline -0.2%**. Paired 95% block-bootstrap CI for RF vs best baseline is `[-1.17, +1.26]` (includes zero). LightGBM achieves **Alert Recall 89.7%** vs Random Forest **83.1%**.
+  - **Horizons $h=3..5$**: Random Forest achieves MAE 38.69 ($h=3$), 40.33 ($h=4$), and 41.51 ($h=5$) vs Damped Anomaly Persistence 38.20 ($h=3$), 39.33 ($h=4$), and 39.79 ($h=5$). Paired bootstrap CIs with the best baseline include zero at $h=3,4$ (`[-1.16, +2.09]`, `[-0.83, +2.63]`), while at $h=5$ the CI `[+0.03, +3.30]` excludes zero with Damped Anomaly Persistence outperforming Random Forest. LightGBM maintains **83.4%–87.9% Alert Recall** across $h=3..5$.
   - **High-Pollution Alert Detection ($\text{AQI} > 200$)**:
     - Compared to the trivial seasonal rule ("alert on every winter day, never in non-winter"):
       - *Alert Precision*: Random Forest ties the trivial rule at $h=2$ (0.821 vs 0.821) and falls strictly below the trivial rule at horizons **$h=3, 4, 5$** (0.809, 0.781, and 0.761 vs 0.821; 95% block CI at $h=5$ is `[-0.137, +0.013]`).
@@ -49,49 +55,64 @@ The system predicts city-wide CPCB-style NAQI from 1 to 5 days ahead ($h=1..5$) 
 
 Evaluated on 887 holdout test days (`2024-04-06` to `2026-09-25`) after refitting on combined Train + Validation data (buffer gaps strictly excluded).
 
-### Primary Model Performance Across Horizons ($h=1..5$)
+### Primary Model Performance Across Horizons (=1..5$)
 
 | Horizon | Model | MAE | RMSE | R² | Mean Bias | Exact Accuracy | Alert Precision | Alert Recall | Skill vs Best Baseline |
 |:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | Day +1 | Persistence | 30.97 | 44.60 | 0.836 | +0.15 | 69.3% | 0.852 | 0.852 | -0.072 |
 | Day +1 | Climatology | 40.37 | 54.23 | 0.757 | +8.46 | 60.8% | 0.819 | 0.779 | -0.397 |
 | Day +1 | Damped Anomaly Persistence | 28.90 | 40.70 | 0.863 | +3.05 | 71.3% | 0.853 | 0.861 | 0.000 (ref) |
-| Day +1 | Ridge | 28.49 | 39.11 | 0.874 | -2.46 | 69.3% | 0.858 | 0.858 | +0.014 |
-| Day +1 | **Random Forest** | 27.57 | 38.84 | 0.876 | +3.02 | 71.0% | 0.842 | 0.870 | +0.046 |
+| Day +1 | Ridge | 28.70 | 39.31 | 0.872 | -4.42 | 70.1% | 0.867 | 0.846 | +0.007 |
+| Day +1 | **Random Forest** | 27.83 | 39.23 | 0.873 | -3.98 | 72.2% | 0.883 | 0.840 | +0.037 |
+| Day +1 | **LightGBM** | 30.06 | 42.71 | 0.849 | +9.87 | 70.9% | 0.787 | 0.927 | -0.040 |
 | Day +2 | Persistence | 42.57 | 59.31 | 0.710 | +0.34 | 61.0% | 0.789 | 0.789 | -0.174 |
 | Day +2 | Climatology | 40.43 | 54.28 | 0.758 | +8.56 | 60.7% | 0.819 | 0.779 | -0.115 |
 | Day +2 | Damped Anomaly Persistence | 36.25 | 49.76 | 0.796 | +5.37 | 65.1% | 0.833 | 0.828 | 0.000 (ref) |
-| Day +2 | Ridge | 37.01 | 49.95 | 0.795 | -5.24 | 63.8% | 0.842 | 0.819 | -0.021 |
-| Day +2 | **Random Forest** | 36.34 | 49.29 | 0.800 | +2.02 | 64.9% | 0.821 | 0.831 | -0.003 |
+| Day +2 | Ridge | 37.51 | 50.50 | 0.790 | -8.30 | 62.9% | 0.845 | 0.807 | -0.035 |
+| Day +2 | **Random Forest** | 36.32 | 49.37 | 0.799 | +0.27 | 65.6% | 0.831 | 0.831 | -0.002 |
+| Day +2 | **LightGBM** | 38.83 | 53.94 | 0.761 | +11.51 | 63.9% | 0.744 | 0.897 | -0.071 |
 | Day +3 | Persistence | 47.25 | 64.95 | 0.654 | +0.53 | 56.5% | 0.764 | 0.764 | -0.237 |
 | Day +3 | Climatology | 40.52 | 54.34 | 0.758 | +8.66 | 60.7% | 0.819 | 0.779 | -0.061 |
 | Day +3 | Damped Anomaly Persistence | 38.20 | 52.20 | 0.776 | +6.59 | 62.9% | 0.833 | 0.813 | 0.000 (ref) |
-| Day +3 | Ridge | 39.71 | 53.56 | 0.764 | -7.67 | 59.9% | 0.833 | 0.770 | -0.040 |
-| Day +3 | **Random Forest** | 38.75 | 52.80 | 0.771 | +1.34 | 61.2% | 0.809 | 0.779 | -0.014 |
+| Day +3 | Ridge | 39.76 | 53.67 | 0.764 | -8.15 | 59.9% | 0.836 | 0.767 | -0.041 |
+| Day +3 | **Random Forest** | 38.69 | 52.83 | 0.771 | +0.01 | 61.0% | 0.814 | 0.767 | -0.013 |
+| Day +3 | **LightGBM** | 41.16 | 56.03 | 0.742 | +8.39 | 61.2% | 0.762 | 0.834 | -0.078 |
 | Day +4 | Persistence | 49.81 | 68.30 | 0.618 | +0.66 | 53.8% | 0.749 | 0.749 | -0.266 |
 | Day +4 | Climatology | 40.53 | 54.34 | 0.758 | +8.70 | 60.5% | 0.819 | 0.779 | -0.031 |
 | Day +4 | Damped Anomaly Persistence | 39.33 | 53.23 | 0.768 | +7.30 | 61.2% | 0.815 | 0.785 | 0.000 (ref) |
-| Day +4 | Ridge | 40.09 | 54.52 | 0.756 | -4.31 | 61.8% | 0.825 | 0.770 | -0.019 |
-| Day +4 | **Random Forest** | 40.26 | 54.35 | 0.758 | +3.02 | 59.8% | 0.781 | 0.752 | -0.024 |
+| Day +4 | Ridge | 40.07 | 54.46 | 0.757 | -3.65 | 62.2% | 0.826 | 0.776 | -0.019 |
+| Day +4 | **Random Forest** | 40.33 | 54.53 | 0.756 | +2.13 | 60.1% | 0.789 | 0.758 | -0.026 |
+| Day +4 | **LightGBM** | 42.77 | 58.07 | 0.723 | +11.18 | 61.2% | 0.745 | 0.846 | -0.087 |
 | Day +5 | Persistence | 52.61 | 70.62 | 0.591 | +0.79 | 52.4% | 0.734 | 0.736 | -0.322 |
 | Day +5 | Climatology | 40.49 | 54.32 | 0.758 | +8.74 | 60.5% | 0.819 | 0.782 | -0.018 |
 | Day +5 | Damped Anomaly Persistence | 39.79 | 53.72 | 0.764 | +7.72 | 60.9% | 0.823 | 0.776 | 0.000 (ref) |
-| Day +5 | Ridge | 40.99 | 55.70 | 0.746 | -0.54 | 60.8% | 0.799 | 0.770 | -0.030 |
-| Day +5 | **Random Forest** | 41.48 | 55.72 | 0.746 | +5.28 | 58.9% | 0.761 | 0.764 | -0.042 |
+| Day +5 | Ridge | 41.03 | 55.71 | 0.746 | +1.80 | 60.3% | 0.798 | 0.788 | -0.031 |
+| Day +5 | **Random Forest** | 41.51 | 55.72 | 0.746 | +4.94 | 59.3% | 0.780 | 0.764 | -0.043 |
+| Day +5 | **LightGBM** | 46.21 | 62.45 | 0.680 | +17.75 | 57.7% | 0.687 | 0.879 | -0.161 |
 
-*Note*: $R^2$ mostly reflects the seasonal cycle (Climatology alone achieves $R^2 pprox 0.76$). All evaluations involving Damped Anomaly Persistence are post-hoc diagnostics.
+### Random Forest vs LightGBM Trade-off Summary (=1..5$)
+
+| Horizon | RF MAE | LGBM MAE | RF R² | LGBM R² | RF Alert Recall | LGBM Alert Recall |
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| Day +1 | **27.83** | 30.06 | **0.873** | 0.849 | 84.0% | **92.7%** |
+| Day +2 | **36.32** | 38.83 | **0.799** | 0.761 | 83.1% | **89.7%** |
+| Day +3 | **38.69** | 41.16 | **0.771** | 0.742 | 76.7% | **83.4%** |
+| Day +4 | **40.33** | 42.77 | **0.756** | 0.723 | 75.8% | **84.6%** |
+| Day +5 | **41.51** | 46.21 | **0.746** | 0.680 | 76.4% | **87.9%** |
+
+*Note*: ^2$ mostly reflects the seasonal cycle (Climatology alone achieves ^2 \approx 0.76$). All evaluations involving Damped Anomaly Persistence are post-hoc diagnostics.
 
 ### Paired Comparisons & 95% Block-Bootstrap Confidence Intervals
 
-Paired differences in daily absolute error (7-day blocks, 2,000 resamples, seed 42). A block-size sensitivity analysis across 7, 14, 21, and 30 days (`outputs/bootstrap_block_sensitivity.csv`) confirms that Random Forest's advantage over the best baseline at Day +1 is robust to block definition, while intervals at Days 2 to 4 span zero across all block sizes:
+Paired differences in daily absolute error (7-day blocks, 2,000 resamples, seed 42). A block-size sensitivity analysis across 7, 14, 21, and 30 days (outputs/bootstrap_block_sensitivity.csv) confirms that Random Forest's advantage over the best baseline at Day +1 is robust to block definition, while intervals at Days 2 to 4 span zero across all block sizes:
 
-| Horizon | Random Forest MAE | Best Baseline | Baseline MAE | Δ MAE (RF - Baseline) [95% CI] | Ridge MAE | Δ MAE (RF - Ridge) [95% CI] |
-|:---:|:---:|:---|:---:|:---:|:---:|:---:|
-| Day +1 | 27.57 | Damped Anomaly Persistence | 28.90 | -1.33 [-2.18, -0.48] | 28.49 | -0.92 [-1.87, -0.03] |
-| Day +2 | 36.34 | Damped Anomaly Persistence | 36.25 | +0.10 [-1.05, +1.22] | 37.01 | -0.67 [-2.06, +0.61] |
-| Day +3 | 38.75 | Damped Anomaly Persistence | 38.20 | +0.55 [-1.07, +2.08] | 39.71 | -0.96 [-2.86, +0.81] |
-| Day +4 | 40.26 | Damped Anomaly Persistence | 39.33 | +0.93 [-0.88, +2.54] | 40.09 | +0.16 [-1.80, +1.95] |
-| Day +5 | 41.48 | Damped Anomaly Persistence | 39.79 | +1.69 [+0.04, +3.22] | 40.99 | +0.49 [-1.60, +2.50] |
+| Horizon | Random Forest MAE | Best Baseline | Baseline MAE | Δ MAE (RF - Baseline) [95% CI] |
+|:---:|:---:|:---|:---:|:---:|
+| Day +1 | 27.83 | Damped Anomaly Persistence | 28.90 | -1.07 [-2.04, -0.05] |
+| Day +2 | 36.32 | Damped Anomaly Persistence | 36.25 | +0.07 [-1.17, +1.26] |
+| Day +3 | 38.69 | Damped Anomaly Persistence | 38.20 | +0.49 [-1.16, +2.09] |
+| Day +4 | 40.33 | Damped Anomaly Persistence | 39.33 | +1.01 [-0.83, +2.63] |
+| Day +5 | 41.51 | Damped Anomaly Persistence | 39.79 | +1.71 [+0.03, +3.30] |
 
 ### Full Test Set Alert Detection Benchmark (Random Forest vs Trivial Seasonal Rule)
 
@@ -159,6 +180,7 @@ Compatible-release ranges in `requirements.txt`:
 - `numpy>=1.26,<3`
 - `scipy>=1.11,<2`
 - `scikit-learn>=1.4,<2`
+- `lightgbm>=4.0.0`
 - `joblib>=1.3,<2`
 - `pyarrow>=14.0,<20`
 - `matplotlib>=3.8,<4`
@@ -168,12 +190,43 @@ Compatible-release ranges in `requirements.txt`:
 - `statsmodels>=0.14,<1`
 - `nbformat>=5.9,<6`
 - `nbclient>=0.9,<1`
+- `tabulate>=0.9,<1`
 
 ---
 
-## 5. Command-Line Inference Demo (`src/predict.py`)
+## 5. Quick Start / Demo Guide
 
-A command-line tool `src/predict.py` generates 5-day forward forecasts from any date in `clean_daily.csv` or for the latest observation. It loads serialized models (`models/rf_h1.pkl`..`rf_h5.pkl`) and feature definitions (`models/feature_columns.json`) with zero retraining.
+Run these commands in order from the project root to verify the pipeline, inspect metrics, and run live predictions:
+
+1. **Verify data-leakage controls and pipeline integrity:**
+   ```bash
+   pytest -q
+   ```
+   *Runs 31 automated unit tests to prove zero data leakage, chronological split integrity, CPCB breakpoint accuracy, and model reproducibility.*
+
+2. **Display the terminal model comparison dashboard:**
+   ```bash
+   python show_metrics.py
+   ```
+   *Prints a clean, tabulated comparison of all models (Persistence, Climatology, Damped Anomaly, Ridge, Random Forest, LightGBM) across all 5 horizons.*
+
+3. **Run a side-by-side severe-day forecast (`2024-11-15`):**
+   ```bash
+   python src/predict.py --date 2024-11-15
+   ```
+   *Shows a side-by-side Random Forest vs LightGBM severe-day prediction to demonstrate the MAE-precision vs extreme-event recall trade-off.*
+
+4. **Generate a real-time 5-day forecast for the latest observation:**
+   ```bash
+   python src/predict.py --latest
+   ```
+   *Generates a 5-day forward forecast from the latest date in `clean_daily.csv` and saves the forecast CSV and PNG chart to `outputs/`.*
+
+---
+
+## 6. Command-Line Inference Demo (`src/predict.py`)
+
+A command-line tool `src/predict.py` generates 5-day forward forecasts from any date in `clean_daily.csv` or for the latest observation. It loads serialized Random Forest (`models/rf_h1.pkl`..`rf_h5.pkl`) and LightGBM (`models/lgbm_h1.pkl`..`lgbm_h5.pkl`) models alongside feature definitions (`models/feature_columns.json`) with zero retraining.
 
 ### Usage
 
@@ -185,35 +238,30 @@ python src/predict.py --date 2024-11-15
 python src/predict.py --latest
 ```
 
-### Real Sample Output (`--latest`)
+### Real Sample Output (`--date 2024-11-15`)
 
 ```text
-Selecting latest date from daily observations: 2026-09-30
+=== DELHI AIR QUALITY 5-DAY FORECAST | BASE DATE: 2024-11-15 ===
 
-===============================================================================================
-DELHI AIR QUALITY 5-DAY FORWARD FORECAST | BASE DATE: 2026-09-30
-===============================================================================================
-Horizon  | Target Date | Pred AQI | Category      | Typical Error | Actual AQI | Advisory
------------------------------------------------------------------------------------------------
-Day +1   | 2026-10-01  | 146.93   | Moderate      | ±27.57        | N/A        | people with breathing or heart conditions, children and older adults should reduce prolonged outdoor exertion
-Day +2   | 2026-10-02  | 137.66   | Moderate      | ±36.34        | N/A        | people with breathing or heart conditions, children and older adults should reduce prolonged outdoor exertion
-Day +3   | 2026-10-03  | 133.96   | Moderate      | ±38.75        | N/A        | people with breathing or heart conditions, children and older adults should reduce prolonged outdoor exertion
-         * Note: at this horizon the model is statistically indistinguishable from a seasonal average
-Day +4   | 2026-10-04  | 136.39   | Moderate      | ±40.26        | N/A        | people with breathing or heart conditions, children and older adults should reduce prolonged outdoor exertion
-         * Note: at this horizon the model is statistically indistinguishable from a seasonal average
-Day +5   | 2026-10-05  | 138.16   | Moderate      | ±41.48        | N/A        | people with breathing or heart conditions, children and older adults should reduce prolonged outdoor exertion
-         * Note: at this horizon the model is statistically indistinguishable from a seasonal average
------------------------------------------------------------------------------------------------
+⚠️  ALERT: High pollution episode forecasted (AQI > 200, Poor or worse) on Day +1, Day +2, Day +3, Day +4, Day +5!
+
+| Horizon   | Target Date   | RF Pred   | LGBM Pred   | Category   | Actual AQI   | Advisory           |
+|-----------|---------------|-----------|-------------|------------|--------------|--------------------|
+| Day +1    | 2024-11-16    | 430.40    | 437.63      | Severe     | 500.00       | Stay indoors       |
+| Day +2    | 2024-11-17    | 376.38    | 419.09      | Very Poor  | 500.00       | Avoid outdoor act. |
+| Day +3    | 2024-11-18    | 352.73    | 383.25      | Very Poor  | 500.00       | Avoid outdoor act. |
+| Day +4    | 2024-11-19    | 353.23    | 360.90      | Very Poor  | 468.75       | Avoid outdoor act. |
+| Day +5    | 2024-11-20    | 339.72    | 324.72      | Very Poor  | 411.23       | Avoid outdoor act. |
+
 Informational only, not medical advice.
-===============================================================================================
 
-Saved forecast table to outputs/forecast_2026-09-30.csv
-Saved forecast figure to outputs/forecast_2026-09-30.png
+Saved forecast table to outputs/forecast_2024-11-15.csv
+Saved forecast figure to outputs/forecast_2024-11-15.png
 ```
 
 ---
 
-## 6. Repository Architecture & Directory Structure
+## 7. Repository Architecture & Directory Structure
 
 ```
 . (project-root)
@@ -222,17 +270,20 @@ Saved forecast figure to outputs/forecast_2026-09-30.png
 │   └── processed/
 │       ├── clean_hourly.parquet       # Cleaned, standardized, interpolated hourly grid (76,680 rows)
 │       ├── clean_daily.csv            # City-wide 24h daily aggregates and clipped AQI (3,195 rows)
-│       └── model_ready.csv            # 38 features and 5 forward targets without NaNs (3,136 rows)
+│       └── model_ready.csv            # 41 features and 5 forward targets without NaNs (3,136 rows)
 ├── docs/                              # Project documentation, full technical report draft, and tracked numbers
 │   ├── numbers_used.csv               # Every single tracked metric and parameter with source provenance
 │   ├── report_draft.md                # 11-section publication-ready technical methodology report
 │   └── slides_outline.md              # 12-slide executive presentation outline
 ├── models/                            # Serialized models (scikit-learn >=1.4 / Python 3.11–3.12 pickle compatibility)
-│   ├── feature_columns.json           # Exact list of 38 engineered feature names
-│   ├── rf_config.json                 # Optimal hyperparameters and target scale per horizon
+│   ├── feature_columns.json           # Exact list of 41 engineered feature names
+│   ├── rf_config.json                 # Optimal Random Forest hyperparameters and target scale per horizon
+│   ├── lgbm_config.json               # Optimal LightGBM hyperparameters per horizon
 │   ├── climatology_train_val.json     # Climatology lookup table fit on Train + Validation
 │   ├── ridge_h1.pkl ... ridge_h5.pkl  # Trained Ridge regression pipelines (StandardScaler + Ridge)
-│   └── rf_h1.pkl ... rf_h5.pkl        # Winning Random Forest models for horizons h=1..5
+│   ├── rf_h1.pkl ... rf_h5.pkl        # Winning Random Forest models for horizons h=1..5
+│   └── lgbm_h1.pkl ... lgbm_h5.pkl    # Sample-weighted LightGBM models for horizons h=1..5
+├── show_metrics.py                    # Terminal dashboard displaying tabulated metrics across all horizons
 ├── notebooks/
 │   └── 01_eda.ipynb                   # Comprehensive exploratory data analysis notebook
 ├── outputs/
@@ -286,7 +337,7 @@ Saved forecast figure to outputs/forecast_2026-09-30.png
 
 ---
 
-## 7. End-to-End Pipeline Reproduction
+## 8. End-to-End Pipeline Reproduction
 
 All scripts run from the repository root using standard Python 3.11–3.12 and rely on the fixed seed `RANDOM_SEED = 42` defined in `src/config.py`:
 
@@ -328,7 +379,7 @@ pytest
 
 ---
 
-## 8. CPCB-Style NAQI Calculation Rules
+## 9. CPCB-Style NAQI Calculation Rules
 
 The daily Air Quality Index follows the Central Pollution Control Board (CPCB) National Air Quality Index methodology (*breakpoints follow CPCB NAQI (2014 revision)*):
 

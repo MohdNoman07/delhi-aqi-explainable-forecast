@@ -59,14 +59,12 @@ Delhi pollution displays strong seasonality, with peak pollution episodes concen
 
 ## 4. Expanding-Window Cross-Validation on Training Set
 
-Configured with `TimeSeriesSplit(n_splits=5, gap=5)` on the training set only (strictly preserving temporal ordering and 5-day boundary gaps; no test set data accessed).
+Configured with `TimeSeriesSplit(n_splits=4, gap=5)` on the training set only (strictly preserving temporal ordering and 5-day boundary gaps; no test set data accessed).
 
 | Fold | Training Window | Train Days | Validation Window | Val Days | Validation Poor+ (AQI > 200) | Validation Severe (AQI > 400) |
 |:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| **Fold 1** | `2018-01-08` to `2018-11-22` | 312 | `2018-11-28` to `2019-10-11` | 314 | **143** (45.54%) | **28** |
-| **Fold 2** | `2018-01-08` to `2019-10-06` | 626 | `2019-10-12` to `2020-08-20` | 314 | **132** (42.04%) | **25** |
-| **Fold 3** | `2018-01-08` to `2020-08-15` | 940 | `2020-08-21` to `2021-07-11` | 314 | **166** (52.87%) | **26** |
-| **Fold 4** | `2018-01-08` to `2021-07-06` | 1254 | `2021-07-12` to `2022-05-21` | 314 | **172** (54.78%) | **25** |
-| **Fold 5** | `2018-01-08` to `2022-05-16` | 1568 | `2022-05-22` to `2023-03-31` | 314 | **151** (48.09%) | **11** |
+| **Fold 1** | `2018-01-08` to `2019-01-23` | 374 | `2019-01-29` to `2020-02-13` | 377 | **198** (52.52%) | **28** |
+| **Fold 2** | `2018-01-08` to `2020-02-08` | 751 | `2020-02-14` to `2021-03-04` | 377 | **146** (38.73%) | **25** |
+| **Fold 3** | `2018-01-08` to `2021-02-27` | 1128 | `2021-03-05` to `2022-03-19` | 377 | **164** (43.50%) | **26** |
+| **Fold 4** | `2018-01-08` to `2022-03-14` | 1505 | `2022-03-20` to `2023-03-31` | 377 | **196** (51.99%) | **11** |
 
-Every validation fold contains at least 132 Poor-or-worse days (42.0% – 54.8% prevalence), providing robust statistical power for hyperparameter tuning and model validation across multiple seasonal cycles.

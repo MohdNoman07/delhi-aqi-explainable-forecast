@@ -90,6 +90,17 @@ def compute_features(df_daily: pd.DataFrame) -> pd.DataFrame:
         ((dates.month == 11) & (dates.day <= 15))
     ).astype(int)
 
+    # ── 5. Advanced interaction & dynamic features ─────────────────────────────
+    # aqi_change_rate: percentage change in AQI from yesterday to today
+    feat["aqi_change_rate"] = (df["aqi"] - df["aqi"].shift(1)) / (df["aqi"].shift(1) + 1e-6)
+    # pm25_wind_interaction: PM2.5 multiplied by wind speed
+    feat["pm25_wind_interaction"] = df["pm25"] * df["wind_speed"]
+    # temp_inversion_proxy: Max temperature minus Min temperature for the day
+    if "temp_max" in df.columns and "temp_min" in df.columns:
+        feat["temp_inversion_proxy"] = df["temp_max"] - df["temp_min"]
+    else:
+        feat["temp_inversion_proxy"] = 0.0
+
     return feat
 
 

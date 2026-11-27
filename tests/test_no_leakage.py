@@ -32,7 +32,7 @@ def test_no_target_in_feature_columns():
     with open(feat_json, "r", encoding="utf-8") as f:
         features = json.load(f)
     
-    assert len(features) == 38, f"Expected 38 features, got {len(features)}"
+    assert len(features) == 41, f"Expected 41 features, got {len(features)}"
     for col in features:
         assert not col.startswith("target_"), f"Target column '{col}' found in feature list!"
         assert "target" not in col.lower(), f"Suspicious column '{col}' found in feature list!"

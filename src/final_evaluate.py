@@ -49,6 +49,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import confusion_matrix
+import lightgbm as lgb
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -195,6 +196,13 @@ def main():
     # Fit / Load Models
     ridge_models = {}
     rf_models = {}
+    lgb_models = {}
+
+    lgb_config_path = models_dir / "lgbm_config.json"
+    lgb_config = {}
+    if lgb_config_path.exists():
+        with open(lgb_config_path, "r", encoding="utf-8") as f:
+            lgb_config = json.load(f)
 
     for h in range(1, 6):
         target_col = f"target_h{h}"
@@ -227,6 +235,22 @@ def main():
                 rf_model.fit(X_train_val, y_train_val)
             rf_models[h] = rf_model
             joblib.dump(rf_model, models_dir / f"rf_h{h}.pkl")
+
+            # Refit LightGBM with sample weights
+            best_lgb_params = lgb_config.get(f"h{h}", {}).get("best_params", {
+                "n_estimators": 200, "learning_rate": 0.05, "num_leaves": 31
+            })
+            lgb_model = lgb.LGBMRegressor(
+                objective="regression_l1",
+                **best_lgb_params,
+                random_state=RANDOM_SEED,
+                verbose=-1,
+                n_jobs=-1
+            )
+            w_train_val = np.where(y_train_val > 400, 5.0, np.where(y_train_val > 300, 3.0, 1.0))
+            lgb_model.fit(X_train_val, y_train_val, sample_weight=w_train_val)
+            lgb_models[h] = lgb_model
+            joblib.dump(lgb_model, models_dir / f"lgbm_h{h}.pkl")
         else:
             ridge_pipe = joblib.load(models_dir / f"ridge_h{h}.pkl") if (models_dir / f"ridge_h{h}.pkl").exists() else None
             if ridge_pipe is None:
@@ -240,6 +264,9 @@ def main():
 
             rf_model = joblib.load(models_dir / f"rf_h{h}.pkl")
             rf_models[h] = rf_model
+
+            if (models_dir / f"lgbm_h{h}.pkl").exists():
+                lgb_models[h] = joblib.load(models_dir / f"lgbm_h{h}.pkl")
 
     # 2. Predict Test Set & Compute Metrics
     all_metrics = []
@@ -283,12 +310,19 @@ def main():
             pred_rf = np.clip(raw_rf_pred, 0.0, 500.0)
         rf_preds_by_h[h] = pred_rf
 
+        # 6. LightGBM
+        if h in lgb_models:
+            pred_lgb = np.clip(lgb_models[h].predict(X_test), 0.0, 500.0)
+        else:
+            pred_lgb = pred_rf
+
         # Evaluate all models
         m_pers = evaluate(y_true_h, pred_pers)
         m_clim = evaluate(y_true_h, pred_clim)
         m_dp = evaluate(y_true_h, pred_damped)
         m_ridge = evaluate(y_true_h, pred_ridge)
         m_rf = evaluate(y_true_h, pred_rf)
+        m_lgb = evaluate(y_true_h, pred_lgb)
 
         # Per-class reports
         for m_name, preds in [
@@ -297,6 +331,7 @@ def main():
             ("Damped Anomaly Persistence", pred_damped),
             ("Ridge", pred_ridge),
             ("Random Forest", pred_rf),
+            ("LightGBM", pred_lgb),
         ]:
             rep = per_class_report(y_true_h, preds)
             rep["model"] = m_name
@@ -309,6 +344,7 @@ def main():
         dp_mae = m_dp["MAE"]
         r_mae = m_ridge["MAE"]
         rf_mae = m_rf["MAE"]
+        lgb_mae = m_lgb["MAE"]
 
         # Fixed selection chosen on VALIDATION set
         chosen_base_name = best_baseline_cfg[str(h)]["best_baseline_name"]
@@ -329,6 +365,7 @@ def main():
             ("Damped Anomaly Persistence", m_dp),
             ("Ridge", m_ridge),
             ("Random Forest", m_rf),
+            ("LightGBM", m_lgb),
         ]:
             cur_mae = met["MAE"]
             s_pers = skill_vs_persistence(cur_mae, p_mae)
@@ -354,8 +391,8 @@ def main():
             })
 
         # Save predictions per date for horizon h
-        for d_str, yt, pp, pc, pdp, pr, pf in zip(
-            test_df["date"], y_true_h, pred_pers, pred_clim, pred_damped, pred_ridge, pred_rf
+        for d_str, yt, pp, pc, pdp, pr, pf, plg in zip(
+            test_df["date"], y_true_h, pred_pers, pred_clim, pred_damped, pred_ridge, pred_rf, pred_lgb
         ):
             test_pred_records.append({
                 "date": d_str,
@@ -366,6 +403,7 @@ def main():
                 "pred_damped_persistence": float(pdp),
                 "pred_ridge": float(pr),
                 "pred_random_forest": float(pf),
+                "pred_lightgbm": float(plg),
             })
 
         # Store confusion data for RF

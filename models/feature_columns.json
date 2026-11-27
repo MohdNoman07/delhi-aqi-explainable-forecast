@@ -36,5 +36,8 @@
   "day_of_year_cos",
   "day_of_week",
   "is_weekend",
-  "stubble_season"
+  "stubble_season",
+  "aqi_change_rate",
+  "pm25_wind_interaction",
+  "temp_inversion_proxy"
 ]

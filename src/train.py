@@ -42,6 +42,7 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import Ridge
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import GridSearchCV, RandomizedSearchCV, TimeSeriesSplit
+import lightgbm as lgb
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -556,6 +557,94 @@ def run_random_forest(train_df, val_df, feature_cols, baseline_maes, cv):
     print("="*115)
 
 
+def run_lightgbm(train_df, val_df, feature_cols, baseline_maes, cv):
+    """
+    Trains and tunes LightGBM (LGBMRegressor) with extreme sample weights.
+    Objective: regression_l1 (MAE optimization).
+    Sample weights:
+      AQI > 400: 5.0
+      AQI > 300: 3.0
+      Otherwise: 1.0
+    Saves models as models/lgbm_h1.pkl through lgbm_h5.pkl.
+    """
+    print("\n" + "="*80)
+    print("TRAINING & TUNING LIGHTGBM REGRESSOR (WITH EXTREME SAMPLE WEIGHTS)")
+    print("="*80)
+
+    X_train = train_df[feature_cols]
+    X_val = val_df[feature_cols]
+
+    lgb_param_dist = {
+        "n_estimators": [100, 200, 300],
+        "learning_rate": [0.03, 0.05, 0.1],
+        "num_leaves": [15, 31, 63],
+        "min_child_samples": [10, 20, 30],
+        "subsample": [0.7, 0.8, 1.0],
+        "colsample_bytree": [0.6, 0.8, 1.0],
+        "reg_alpha": [0.0, 0.1, 1.0],
+        "reg_lambda": [0.0, 0.1, 1.0],
+    }
+
+    out_dir = REPO_ROOT / "outputs"
+    models_dir = REPO_ROOT / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+
+    lgb_config_dict = {}
+
+    for h in range(1, 6):
+        target_col = f"target_h{h}"
+        y_train = train_df[target_col].values
+        y_val = val_df[target_col].values
+
+        p_mae = baseline_maes[h]["persistence"]
+        c_mae = baseline_maes[h]["climatology"]
+        best_b_mae = baseline_maes[h]["best_baseline_mae"]
+
+        # Sample weighting for extreme events:
+        # AQI > 400 => 5.0, AQI > 300 => 3.0, otherwise 1.0
+        weights_train = np.where(y_train > 400, 5.0, np.where(y_train > 300, 3.0, 1.0))
+
+        print(f"[Horizon h={h}] Tuning LightGBM on raw AQI with MAE objective & sample weights...")
+        base_lgb = lgb.LGBMRegressor(
+            objective="regression_l1",
+            random_state=RANDOM_SEED,
+            verbose=-1,
+            n_jobs=-1
+        )
+
+        search = RandomizedSearchCV(
+            base_lgb,
+            lgb_param_dist,
+            n_iter=15,
+            scoring="neg_mean_absolute_error",
+            cv=cv,
+            random_state=RANDOM_SEED,
+            n_jobs=-1
+        )
+        search.fit(X_train, y_train, sample_weight=weights_train)
+        best_model = search.best_estimator_
+        best_params = search.best_params_
+
+        # Evaluate on validation
+        pred_val = np.clip(best_model.predict(X_val), 0.0, 500.0)
+        met = evaluate(y_val, pred_val)
+
+        joblib.dump(best_model, models_dir / f"lgbm_h{h}.pkl")
+        lgb_config_dict[f"h{h}"] = {
+            "best_params": best_params,
+            "val_mae": met["MAE"],
+            "val_rmse": met["RMSE"],
+            "val_r2": met["R2"]
+        }
+
+        s_best = skill_vs_best_baseline(met["MAE"], best_b_mae)
+        print(f"[Horizon h={h}] LightGBM Val MAE: {met['MAE']:.2f} | RMSE: {met['RMSE']:.2f} | R²: {met['R2']:.3f} | Skill vs Best Baseline: {s_best*100:+.1f}%")
+
+    with open(models_dir / "lgbm_config.json", "w", encoding="utf-8") as f:
+        json.dump(lgb_config_dict, f, indent=2)
+    print("Saved LightGBM models to models/lgbm_h1.pkl ... lgbm_h5.pkl and config to models/lgbm_config.json")
+
+
 def plot_rf_feature_importances(model_h1, model_h5, feature_names, out_path):
     """Plots horizontal bar charts of top 15 feature importances for h=1 and h=5."""
     imp_h1 = pd.Series(model_h1.feature_importances_, index=feature_names).sort_values(ascending=False).head(15)
@@ -595,6 +684,7 @@ def main():
     baseline_maes = run_baselines(train_df, val_df, feature_cols, climatology_map, cv)
     if not args.baselines_only:
         run_random_forest(train_df, val_df, feature_cols, baseline_maes, cv)
+        run_lightgbm(train_df, val_df, feature_cols, baseline_maes, cv)
 
 
 if __name__ == "__main__":

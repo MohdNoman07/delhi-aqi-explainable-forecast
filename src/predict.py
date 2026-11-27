@@ -27,6 +27,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from tabulate import tabulate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -35,14 +36,14 @@ if str(REPO_ROOT) not in sys.path:
 from src.evaluate import get_aqi_category_6
 from src.features import build_feature_row_for_date
 
-# Health Advisories per CPCB AQI Category
+# Health Advisories per CPCB AQI Category (concise codes for clean terminal display)
 ADVISORIES = {
-    "Good": "normal outdoor activity",
-    "Satisfactory": "unusually sensitive people should reduce prolonged outdoor exertion",
-    "Moderate": "people with breathing or heart conditions, children and older adults should reduce prolonged outdoor exertion",
-    "Poor": "avoid prolonged outdoor exertion",
-    "Very Poor": "avoid outdoor activity where possible",
-    "Severe": "stay indoors and avoid exertion",
+    "Good": "Normal activity",
+    "Satisfactory": "Sensitive: reduce",
+    "Moderate": "Reduce exertion",
+    "Poor": "Avoid prolonged",
+    "Very Poor": "Avoid outdoor act.",
+    "Severe": "Stay indoors",
 }
 
 # Standard Category Color Scheme
@@ -66,11 +67,16 @@ def load_resources():
         feature_cols = json.load(f)
 
     models = {}
+    lgbm_models = {}
     for h in range(1, 6):
         m_path = models_dir / f"rf_h{h}.pkl"
         if not m_path.exists():
             raise FileNotFoundError(f"Trained model not found at {m_path}")
         models[h] = joblib.load(m_path)
+
+        lgb_path = models_dir / f"lgbm_h{h}.pkl"
+        if lgb_path.exists():
+            lgbm_models[h] = joblib.load(lgb_path)
 
     # Read typical errors from outputs/metrics.csv
     metrics_path = REPO_ROOT / "outputs" / "metrics.csv"
@@ -89,7 +95,19 @@ def load_resources():
             if h in ci_df.index and bool(ci_df.loc[h, "includes_zero"]):
                 ci_notes[h] = "at this horizon the model is statistically indistinguishable from the best baseline"
 
-    return feature_cols, models, typical_maes, ci_notes
+    # Read rf_config for log target scale
+    config_path = models_dir / "rf_config.json"
+    use_logs = {}
+    if config_path.exists():
+        with open(config_path, "r", encoding="utf-8") as f:
+            cfg = json.load(f)
+            for h in range(1, 6):
+                use_logs[h] = cfg.get(f"h{h}", {}).get("use_log", False)
+    else:
+        for h in range(1, 6):
+            use_logs[h] = False
+
+    return feature_cols, models, lgbm_models, typical_maes, ci_notes, use_logs
 
 
 def run_prediction(date_str: str, out_dir: Path | str | None = None) -> pd.DataFrame:
@@ -105,7 +123,7 @@ def run_prediction(date_str: str, out_dir: Path | str | None = None) -> pd.DataF
 
     # Build feature vector
     feat_row = build_feature_row_for_date(daily_df, t_dt)
-    feature_cols, models, typical_maes, ci_notes = load_resources()
+    feature_cols, models, lgbm_models, typical_maes, ci_notes, use_logs = load_resources()
 
     X_in = feat_row[feature_cols]
 
@@ -120,12 +138,21 @@ def run_prediction(date_str: str, out_dir: Path | str | None = None) -> pd.DataF
         target_str = target_dt.strftime("%Y-%m-%d")
 
         raw_pred = float(models[h].predict(X_in)[0])
+        if use_logs.get(h, False):
+            raw_pred = float(np.expm1(raw_pred))
         pred_clipped = float(np.clip(raw_pred, 0.0, 500.0))
+
+        if h in lgbm_models:
+            raw_lgb = float(lgbm_models[h].predict(X_in)[0])
+            lgb_clipped = float(np.clip(raw_lgb, 0.0, 500.0))
+        else:
+            lgb_clipped = float("nan")
+
         cat = get_aqi_category_6(pred_clipped)
         advisory = ADVISORIES[cat]
         typical_err = typical_maes[h]
 
-        if pred_clipped > 200.0:
+        if pred_clipped > 200.0 or (not np.isnan(lgb_clipped) and lgb_clipped > 200.0):
             any_poor_or_worse = True
 
         actual_aqi = daily_map.get(target_dt, np.nan)
@@ -139,6 +166,7 @@ def run_prediction(date_str: str, out_dir: Path | str | None = None) -> pd.DataF
             "forecast_date": date_str_fmt,
             "target_date": target_str,
             "predicted_aqi": round(pred_clipped, 2),
+            "lgbm_aqi": round(lgb_clipped, 2) if not np.isnan(lgb_clipped) else np.nan,
             "category": cat,
             "advisory": advisory,
             "typical_mae": round(typical_err, 2),
@@ -150,30 +178,32 @@ def run_prediction(date_str: str, out_dir: Path | str | None = None) -> pd.DataF
     df_fc = pd.DataFrame(forecast_records)
 
     # ── Console Output ──────────────────────────────────────────────────────────
-    print("\n" + "="*95)
-    print(f"DELHI AIR QUALITY 5-DAY FORWARD FORECAST | BASE DATE: {date_str_fmt}")
-    print("="*95)
+    print(f"\n=== DELHI AIR QUALITY 5-DAY FORECAST | BASE DATE: {date_str_fmt} ===\n")
 
     if any_poor_or_worse:
-        alert_days = [r["horizon"] for r in forecast_records if r["predicted_aqi"] > 200.0]
-        print(f"⚠️  ALERT: High pollution episode forecasted (AQI > 200, Poor or worse) on {', '.join(alert_days)}!")
-        print("-" * 95)
+        alert_days = [
+            r["horizon"]
+            for r in forecast_records
+            if r["predicted_aqi"] > 200.0 or (pd.notna(r["lgbm_aqi"]) and r["lgbm_aqi"] > 200.0)
+        ]
+        print(f"⚠️  ALERT: High pollution episode forecasted (AQI > 200, Poor or worse) on {', '.join(alert_days)}!\n")
 
-    header = f"{'Horizon':<8} | {'Target Date':<11} | {'Pred AQI':<8} | {'Category':<13} | {'Typical Error':<13} | {'Actual AQI':<10} | {'Advisory'}"
-    print(header)
-    print("-" * 95)
+    table_rows = []
     for r in forecast_records:
-        row_str = (
-            f"{r['horizon']:<8} | {r['target_date']:<11} | {r['predicted_aqi']:<8.2f} | "
-            f"{r['category']:<13} | ±{r['typical_mae']:<12.2f} | {r['actual_aqi']:<10} | {r['advisory']}"
-        )
-        print(row_str)
-        if r["note"]:
-            print(f"         * Note: {r['note']}")
+        lgb_str = f"{r['lgbm_aqi']:.2f}" if pd.notna(r["lgbm_aqi"]) else "N/A"
+        table_rows.append([
+            r["horizon"],
+            r["target_date"],
+            f"{r['predicted_aqi']:.2f}",
+            lgb_str,
+            r["category"],
+            r["actual_aqi"],
+            r["advisory"],
+        ])
 
-    print("-" * 95)
-    print("Informational only, not medical advice.")
-    print("=" * 95)
+    headers = ["Horizon", "Target Date", "RF Pred", "LGBM Pred", "Category", "Actual AQI", "Advisory"]
+    print(tabulate(table_rows, headers=headers, tablefmt="github", disable_numparse=True))
+    print("\nInformational only, not medical advice.")
 
     # ── Save Outputs ────────────────────────────────────────────────────────────
     target_out_dir = Path(out_dir) if out_dir is not None else (REPO_ROOT / "outputs")
@@ -181,7 +211,7 @@ def run_prediction(date_str: str, out_dir: Path | str | None = None) -> pd.DataF
 
     # 1. Save CSV
     out_csv = target_out_dir / f"forecast_{date_str_fmt}.csv"
-    save_cols = ["horizon", "forecast_date", "target_date", "predicted_aqi", "category", "typical_mae", "actual_aqi", "advisory", "note"]
+    save_cols = ["horizon", "forecast_date", "target_date", "predicted_aqi", "lgbm_aqi", "category", "typical_mae", "actual_aqi", "advisory", "note"]
     df_fc[save_cols].to_csv(out_csv, index=False)
     print(f"\nSaved forecast table to {out_csv}")
 
